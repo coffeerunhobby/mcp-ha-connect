@@ -450,6 +450,51 @@ describe('FortiGate networks: create', () => {
         expect(f.writes.filter((w) => w.method === 'DELETE')).toEqual([]);
     });
 
+    it('the undo removes only its own DHCP server: one someone else adds on the new interface stays (and so does the interface)', async () => {
+        const other = { id: 9, status: 'enable', interface: 'vlan30', 'default-gateway': '192.168.30.1', netmask: '255.255.255.0', 'ip-range': [{ 'start-ip': '192.168.30.5', 'end-ip': '192.168.30.9' }], 'reserved-address': [] };
+        // Its own refused for sure: nothing of a server is removed, not even one saying the same.
+        const f = fortigate();
+        f.hooks.failWrite = (w) => {
+            if (!(w.method === 'POST' && w.segments[0] === 'system.dhcp')) return undefined;
+            f.state.servers.push({ ...clone(other), 'ip-range': clone(SERVER['ip-range']) });
+            return new FortiGateError('refused');
+        };
+        expect((await refused(run(f, create()))).code).toBe('CONFLICT');
+        expect(f.state.servers.some((s) => s.id === 9)).toBe(true);
+        expect(f.writes.some((w) => w.method === 'DELETE' && w.segments[0] === 'system.dhcp')).toBe(false);
+        // Its own stored without an answer: that one (saying what was written) goes, the other stays.
+        const g = fortigate();
+        g.hooks.loseAnswer = (w) => {
+            if (!(w.method === 'POST' && w.segments[0] === 'system.dhcp')) return undefined;
+            g.state.servers.push(clone(other));
+            return lost();
+        };
+        expect((await refused(run(g, create()))).code).toBe('CONFLICT');
+        expect(g.state.servers.filter((s) => s.interface === 'vlan30').map((s) => s.id)).toEqual([9]);
+    });
+
+    it('without its answer, its own DHCP server is the one on the new interface saying what was written', async () => {
+        const server = (over: Raw) => ({ status: 'enable', interface: 'vlan30', 'default-gateway': '192.168.30.1', netmask: '255.255.255.0', 'ip-range': clone(SERVER['ip-range']), 'reserved-address': [], ...over });
+        const decoys = [server({ id: 20, interface: 'iot' }), server({ id: 21, 'default-gateway': '192.168.30.2' }), server({ id: 22, netmask: '255.255.255.128' }), server({ id: 23, 'ip-range': [{ 'start-ip': '192.168.30.100', 'end-ip': '192.168.30.201' }] })];
+        const f = fortigate();
+        f.hooks.loseAnswer = (w) => {
+            if (!(w.method === 'POST' && w.segments[0] === 'system.dhcp')) return undefined;
+            f.state.servers.push(...clone(decoys));
+            return lost();
+        };
+        expect((await refused(run(f, create()))).code).toBe('CONFLICT');
+        expect(f.state.servers.map((s) => s.id).sort()).toEqual([1, 2, 20, 21, 22, 23]);
+        // Two saying the same: which is this one can't be told, nothing is removed.
+        const g = fortigate();
+        g.hooks.loseAnswer = (w) => {
+            if (!(w.method === 'POST' && w.segments[0] === 'system.dhcp')) return undefined;
+            g.state.servers.push(server({ id: 24 }));
+            return lost();
+        };
+        expect((await refused(run(g, create()))).code).toBe('CONFLICT');
+        expect(g.writes.filter((w) => w.method === 'DELETE')).toEqual([]);
+    });
+
     it('the undo removes only DHCP servers on the new interface, and checks the interface is gone', async () => {
         // One someone adds on iot meanwhile stays.
         const f = fortigate();

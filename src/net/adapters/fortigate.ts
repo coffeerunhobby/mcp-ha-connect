@@ -702,6 +702,11 @@ export class FortiGateNetworkController implements NetworkController {
                 'Nothing passes between it and the other networks or the internet until a policy allows it (net_createRule).',
             ];
             const ours = (raw: Raw) => text(raw.type) === 'vlan' && text(raw.interface) === parentName && Number(raw.vlanid) === vlan && toCidr(raw.ip) === toCidr(body.ip);
+            /** This attempt's DHCP server when its answer got lost: one on the new interface saying what was written. */
+            const ourServer = (s: Raw) =>
+                text(s.interface) === ifname &&
+                (['default-gateway', 'netmask'] as const).every((k) => text(s[k]) === text(serverBody?.[k])) &&
+                JSON.stringify(list(s['ip-range']).map((r) => [text(r['start-ip']), text(r['end-ip'])])) === JSON.stringify(list(serverBody?.['ip-range']).map((r) => [text(r['start-ip']), text(r['end-ip'])]));
             execute = async () => {
                 let stored: 'no' | 'yes' | 'maybe' = 'no';
                 let serverUnsure = false;
@@ -715,6 +720,7 @@ export class FortiGateNetworkController implements NetworkController {
                     }
                     if (serverBody) {
                         try {
+                            // The last write: once answered, nothing is undone any more.
                             await this.send(() => this.client.cmdbWrite('POST', ['system.dhcp', 'server'], serverBody), "the new network's DHCP server", 'net_listNetworks');
                         } catch (error) {
                             serverUnsure = error instanceof FortiGateError && error.maybeDone;
@@ -723,7 +729,7 @@ export class FortiGateNetworkController implements NetworkController {
                     }
                 } catch (error) {
                     if (stored === 'no') throw error;
-                    if (!(await this.undoNetwork(ifname, ours))) {
+                    if (!(await this.undoNetwork(ifname, ours, serverUnsure ? ourServer : undefined))) {
                         throw new NetError('CONFLICT', `Creating network '${name}' failed halfway and what it made couldn't all be removed again: interface ${ifname} and its DHCP server may be left. Check net_listNetworks.`);
                     }
                     if (stored === 'maybe' || serverUnsure) {
@@ -924,17 +930,21 @@ export class FortiGateNetworkController implements NetworkController {
 
     /**
      * Removes a network a create couldn't finish, only when the interface of that name is the one
-     * written: first the DHCP servers on it (the plan saw no interface of that name, and a server can't
-     * name a missing one, so they are this attempt's), then the interface. True when nothing of it is
-     * left; an interface of that name saying something else is someone else's, and nothing is removed.
+     * written: first this attempt's DHCP server when it may be stored (its answer got lost: the one server
+     * on it saying what was written; never another one), then the interface. True when nothing of it is left;
+     * an interface of that name saying something else is someone else's, and nothing is removed. A server
+     * someone else put on it keeps the interface (FortiOS refuses removing it), so that is left too.
      */
-    private async undoNetwork(name: string, ours: (raw: Raw) => boolean): Promise<boolean> {
+    private async undoNetwork(name: string, ours: (raw: Raw) => boolean, server: ((s: Raw) => boolean) | undefined): Promise<boolean> {
         try {
             const found = list((await this.client.cmdb<Raw[]>('system', 'interface')).results).find((i) => text(i.name) === name);
             if (found === undefined) return true;
             if (!ours(found)) return false;
-            const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
-            for (const s of servers) if (text(s.interface) === name) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
+            if (server) {
+                const mine = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results).filter(server);
+                if (mine.length > 1) return false;
+                if (mine.length) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(mine[0].id)]);
+            }
             await this.client.cmdbWrite('DELETE', ['system', 'interface', name]);
             return !list((await this.client.cmdb<Raw[]>('system', 'interface')).results).some((i) => text(i.name) === name);
         } catch {
