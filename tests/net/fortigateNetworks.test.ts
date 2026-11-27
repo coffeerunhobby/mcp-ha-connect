@@ -935,7 +935,13 @@ describe('FortiGate networks: update', () => {
     it('a DHCP change lost or not put back, or the network change refused, says what happened', async () => {
         const f = await withGuests();
         f.hooks.failWrite = (w) => (w.segments[0] === 'system.dhcp' ? lost() : undefined);
-        expect((await refused(run(f, update('Guests', { gateway: '192.168.31.1/24', dhcp: { enabled: false } })))).message).toMatch(/may or may not be stored/);
+        expect((await refused(run(f, update('Guests', { name: 'G2', gateway: '192.168.31.1/24', dhcp: { enabled: false } })))).message).toBe(
+            "Changing network 'Guests' stopped halfway: its new name and address are stored, and its DHCP change may or may not be; nothing is put back. Check net_listNetworks."
+        );
+        expect(f.writes).toHaveLength(2);
+        const f2 = await withGuests();
+        f2.hooks.failWrite = (w) => (w.segments[0] === 'system.dhcp' ? lost() : undefined);
+        expect((await refused(run(f2, update('Guests', { gateway: '192.168.31.1/24', dhcp: { enabled: false } })))).message).toMatch(/its new address is stored/);
         const g = await withGuests();
         g.hooks.failWrite = (w, n) => (n > 0 ? new FortiGateError('refused') : undefined);
         expect((await refused(run(g, update('Guests', { gateway: '192.168.31.1/24', dhcp: { enabled: false } })))).message).toMatch(/couldn't be put back/);

@@ -858,12 +858,18 @@ export class FortiGateNetworkController implements NetworkController {
                     // Nothing was written before this step: a refusal is the answer, and a write without an answer
                     // already says it may or may not be stored (send), as every single FortiGate write does.
                     if (!ifaceDone) throw error;
+                    // The DHCP change may be stored: putting the network back could leave new DHCP on the old
+                    // address, so it is left as it is and said (as a policy change that may be stored is).
                     if (error instanceof FortiGateError && error.maybeDone) {
-                        throw new NetError('CONFLICT', `Changing network '${current.name}' stopped halfway: the network is changed, and its DHCP change may or may not be stored. Check net_listNetworks.`);
+                        throw new NetError(
+                            'CONFLICT',
+                            `Changing network '${current.name}' stopped halfway: its new ${Object.keys(ifacePatch).map((key) => (key === 'alias' ? 'name' : 'address')).join(' and ')} ${Object.keys(ifacePatch).length > 1 ? 'are' : 'is'} stored, and its DHCP change may or may not be; nothing is put back. Check net_listNetworks.`
+                        );
                     }
                     // The DHCP change (a PUT or a new server) surely failed, so nothing of it is stored: with the
                     // network's name and address back, everything is as before and the refusal is the answer.
                     try {
+                        // As read: FortiOS reads and takes `ip` as "<address> <mask>" alike (what fortiAddress writes).
                         await this.client.cmdbWrite('PUT', ['system', 'interface', current.id], Object.fromEntries(Object.keys(ifacePatch).map((key) => [key, raw[key] ?? ''])));
                     } catch {
                         throw new NetError('CONFLICT', `Changing network '${current.name}' failed halfway: the network is changed but its DHCP isn't, and it couldn't be put back. Check net_listNetworks.`);
