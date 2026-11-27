@@ -114,7 +114,7 @@ describe('FortiGate DHCP reservations: plan', () => {
 
     it('everything else stays refused (UNSUPPORTED)', async () => {
         const { adapter, writes } = fortigate();
-        await expect(adapter.plan({ op: 'delete', kind: 'network', ref: { id: 'lan' } })).rejects.toMatchObject({ code: 'UNSUPPORTED', details: { capability: 'network' } });
+        await expect(adapter.plan({ op: 'assign', kind: 'port', port: { device: { id: 'fortigate' }, port: 1 }, networks: { tagged: 'none' } })).rejects.toMatchObject({ code: 'UNSUPPORTED', details: { capability: 'port' } });
         await expect(adapter.plan({ op: 'set', kind: 'mdnsRepeater', enabled: true })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
         expect(writes).toEqual([]);
     });

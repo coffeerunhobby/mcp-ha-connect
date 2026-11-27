@@ -332,10 +332,10 @@ networks (routed LAN-side interfaces, with their DHCP servers), physical ports, 
 those the model can't say, e.g. zones, named schedules, internet services, users, custom services, are `foreign`),
 address groups, DHCP reservations, clients (DHCP leases and ARP) and firmware with `controller: "fortigate"`.
 
-**Changes: DHCP reservations (since 2.7.0) and firewall policies (since 2.8.0)**; every other change is refused.
+**Changes: DHCP reservations (since 2.7.0), firewall policies (since 2.8.0) and networks (VLANs, since 2.9.0)**; every other change is refused.
 As on the other controllers: a dry run first (with a `basis`), the change is planned again right before it is written
 (anything changed meanwhile is a `CONFLICT`, nothing written), and read back afterwards. The REST API admin needs
-write access to the DHCP and firewall settings (a read-only profile gets HTTP 403); `FORTIGATE_READ_ONLY=true`
+write access to the network (interfaces), DHCP and firewall settings (a read-only profile gets HTTP 403); `FORTIGATE_READ_ONLY=true`
 refuses every change.
 
 *Reservations:* `net_setReservation` and `net_deleteReservation` write the reserved-address table of the network's
@@ -364,6 +364,25 @@ its own address; anything unreadable counts) may only change in ways that let mo
 removed or moved down, an allow moved up. Blocking a network from the internet or from this server's network stays
 possible (replies to connections it starts still pass). Traffic no policy allows is dropped, so the plan says what a
 removed allow means.
+
+*Networks:* `net_createNetwork`, `net_updateNetwork` and `net_deleteNetwork` write `system/interface` and
+`system.dhcp/server`; live-tested on a FortiGate 80F with FortiOS 7.4.13. A new network is a VLAN interface on the
+FortiGate's LAN interface (the one LAN-role port, aggregate or hardware switch with an address; FortiLink is not one),
+named `vlan<id>` with the network's name as its alias, so every port of that interface carries it tagged. It answers
+ping and nothing else (it is not administered from there), and reaches nothing until a policy allows it
+(`net_createRule`). DHCP is a DHCP server of its own (a lease of 5 to 10080 minutes, FortiOS's default of 7 days when
+none is given; DNS servers if given, else the FortiGate's own DNS settings). A change can rename a network (any
+network: its alias), change its DHCP (switching it off keeps the server and its reservations), or give a VLAN network
+a new address with its DHCP range. Refused with the reason: a VLAN id change (FortiOS can't; remove and create it
+again), a name over 25 characters or with quotes, backslashes or control characters, a VLAN, interface name, network
+name or subnet already in use (WAN subnets too), a guest or VLAN-only network, isolation, IPv6, several DHCP servers
+or ranges, secondary subnets, a new address or removal of anything but a VLAN, and a FortiGate whose LAN interface
+can't be told. A network is removed (with its DHCP server) or gets a new address only once nothing else uses it:
+FortiOS's own list of what refers to the interface (policies, routes, ...), DHCP reservations and secondary subnets
+are named. **This server stays reachable:** the network holding it, or the address it reaches the FortiGate on, keeps
+its address and DHCP and stays; without `MCP_SERVER_ADDRESSES` that is every network. Devices online on a network
+removed or moved need `allowLockout`. A change that can't be finished is undone (a half-made network is removed
+again, a removed DHCP server put back), or a `CONFLICT` says what may be left.
 
 `fortigate_read` reads what the `net_` model doesn't cover:
 
@@ -606,7 +625,7 @@ Clients only see the tools they may use: `tools/list` is filtered by the caller'
 | `FORTIGATE_CERT_SHA256` | - | **Recommended.** The FortiGate certificate's SHA-256 fingerprint (colons allowed): exactly that certificate is trusted, any other ends the connection before the token is sent. Replaces `FORTIGATE_STRICT_SSL` |
 | `FORTIGATE_STRICT_SSL` | `true` | Validate the certificate against the system CAs; `false` accepts any certificate (this client only). Prefer `FORTIGATE_CERT_SHA256` |
 | `FORTIGATE_VDOM` | - | The VDOM to read; default the token's own (`root`) |
-| `FORTIGATE_READ_ONLY` | `false` | `true`: every change through the tools is refused (reads only); today that is DHCP reservations and firewall policies |
+| `FORTIGATE_READ_ONLY` | `false` | `true`: every change through the tools is refused (reads only); today that is networks, DHCP reservations and firewall policies |
 | `FORTIGATE_TIMEOUT` | `15000` | Request timeout (ms) |
 
 ## Advanced Configuration Examples

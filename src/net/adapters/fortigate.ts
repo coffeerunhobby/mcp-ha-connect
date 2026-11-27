@@ -1,6 +1,7 @@
 /**
  * FortiGate adapter for the vendor-neutral net_* tools (FortiOS 7.x REST API). It reads everything
- * below; of the changes it makes DHCP reservations (2.7.0) and firewall policies (2.8.0), the rest is refused.
+ * below; of the changes it makes DHCP reservations (2.7.0), firewall policies (2.8.0) and networks (2.9.0), the rest
+ * is refused.
  *
  * What it reads (src/fortigateClient):
  * - networks: cmdb system/interface (routed LAN interfaces: physical, hardware switch, VLAN,
@@ -30,6 +31,9 @@
  * moves it in one call, PUT changes it, DELETE removes it; FortiOS refuses a name twice (-651) and
  * an address object in use (-23). See planRule and fortigateRules.ts.
  *
+ * Changes (2.9.0): networks, as VLAN interfaces on the LAN interface with a DHCP server of their own
+ * (mapped live on a FortiGate 80F, FortiOS 7.4.13). See planNetwork and fortigateNetworks.ts.
+ *
  * Every change is planned again right before writing (CONFLICT if anything changed) and read back.
  * FORTIGATE_READ_ONLY=true refuses them all. Everything else is refused (UNSUPPORTED).
  */
@@ -40,6 +44,7 @@ import { formatMac, normalizeMac } from '../../omadaClient/client.js';
 import { FortiGateError, type FortiGateClient } from '../../fortigateClient/index.js';
 import { inSubnet, ipToNumber, parseCidr } from '../../utils/ipv4.js';
 import { checkReservationDelete, checkReservationSet } from '../reservations.js';
+import { checkGateway, checkNetworkUnique, checkVlan } from '../validate.js';
 import {
     NetError,
     type ApplyResult,
@@ -85,17 +90,21 @@ import {
     type Raw,
     type RuleContext,
 } from './fortigateRules.js';
+import { checkAlias, checkFree, dhcpServerFields, fortiAddress, lanParent, NEW_NETWORK_ACCESS, restorable, usersOf, vlanInterfaceName, withoutSecrets } from './fortigateNetworks.js';
 import { resolve } from './omadaRules.js';
 
 export { maskToPrefix, toCidr } from './fortigateRules.js';
 
-export const FORTIGATE_READ_ONLY = 'The FortiGate changes only DHCP reservations and firewall policies through these tools for now; make other changes in its web UI.';
+export const FORTIGATE_READ_ONLY = 'The FortiGate changes only networks (VLANs), DHCP reservations and firewall policies through these tools for now; make other changes in its web UI.';
 export const FORTIGATE_READ_ONLY_SETTING = 'The FortiGate is read-only here (FORTIGATE_READ_ONLY=true); nothing is changed through these tools.';
 /** The vendor object a reservation step writes. */
 const RESERVATION_OBJECT = 'fortigate.system.dhcp/server.reserved-address';
 /** The vendor objects a rule step writes. */
 const POLICY_OBJECT = 'fortigate.firewall/policy';
 const ADDRESS_OBJECT = 'fortigate.firewall/address';
+/** The vendor objects a network step writes. */
+const INTERFACE_OBJECT = 'fortigate.system/interface';
+const DHCP_SERVER_OBJECT = 'fortigate.system.dhcp/server';
 /** A change that stopped while its address objects were being made, with everything it made removed again. */
 const NOTHING_KEPT = () =>
     new FortiGateError("The FortiGate stopped answering while an address object was being made; nothing of this change was kept (what was stored is removed again). Plan it again.", 'unreachable');
@@ -142,7 +151,7 @@ export class FortiGateNetworkController implements NetworkController {
         const writes = this.client.readOnly ? 'unsupported' : 'native';
         return {
             vendor: 'fortigate',
-            networks: { create: 'unsupported', isolation: 'unsupported', ipv6: 'unsupported', guestPurpose: 'unsupported' },
+            networks: { create: writes, isolation: 'unsupported', ipv6: 'unsupported', guestPurpose: 'unsupported' },
             wifi: { create: 'unsupported', bands: [], security: [], pmf: 'unsupported', fastRoaming: 'unsupported', bandSteering: 'unsupported' },
             ports: { profiles: 'unsupported', assign: 'unsupported' },
             rules: { between: writes, toInternet: writes, deviceMatch: 'unsupported', wifiMatch: 'unsupported', stateful: writes, schedule: 'unsupported' },
@@ -428,8 +437,9 @@ export class FortiGateNetworkController implements NetworkController {
     }
 
     async plan(change: Change): Promise<Plan> {
-        if (change.kind !== 'reservation' && change.kind !== 'rule') throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY, { capability: change.kind });
-        if (this.client.readOnly) throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY_SETTING, { capability: change.kind === 'rule' ? 'rules' : 'reservations' });
+        if (change.kind !== 'reservation' && change.kind !== 'rule' && change.kind !== 'network') throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY, { capability: change.kind });
+        if (this.client.readOnly) throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY_SETTING, { capability: change.kind === 'rule' ? 'rules' : change.kind === 'network' ? 'networks' : 'reservations' });
+        if (change.kind === 'network') return await this.planNetwork(change);
         return change.kind === 'rule' ? await this.planRule(change) : await this.planReservation(change);
     }
 
@@ -439,7 +449,9 @@ export class FortiGateNetworkController implements NetworkController {
             const fresh = await this.plan(plan.change);
             if (fresh.basis !== plan.basis) throw new NetError('CONFLICT', 'The FortiGate changed after this change was planned; nothing was written. Plan it again.');
             if (fresh.wouldLockOut.length && !options.allowLockout) {
-                throw new NetError('LOCKOUT', `This moves ${fresh.wouldLockOut.length} online device(s) to another address at their next DHCP renewal. Nothing was changed; repeat with allowLockout and the dry run's basis if that is intended.`, {
+                const what = fresh.change.kind === 'network' ? 'cuts off' : 'moves';
+                const how = fresh.change.kind === 'network' ? '' : ' to another address at their next DHCP renewal';
+                throw new NetError('LOCKOUT', `This ${what} ${fresh.wouldLockOut.length} online device(s)${how}. Nothing was changed; repeat with allowLockout and the dry run's basis if that is intended.`, {
                     clients: fresh.wouldLockOut,
                 });
             }
@@ -618,6 +630,323 @@ export class FortiGateNetworkController implements NetworkController {
         };
         this.executors.set(plan, execute);
         return plan;
+    }
+
+    /**
+     * Plans one network change: a VLAN interface on the LAN interface with a DHCP server of its own
+     * (fortigateNetworks.ts). The basis covers every interface and DHCP server, what uses the network
+     * and the devices it cuts off: anything else changed since is a CONFLICT.
+     *
+     * A network that may hold this server (or the address it reaches the FortiGate on) keeps its address
+     * and DHCP, and stays; without MCP_SERVER_ADDRESSES that is every network. Only VLAN networks are
+     * removed or get a new address, and only once nothing but their own DHCP server uses them.
+     */
+    private async planNetwork(change: Extract<Change, { kind: 'network' }>): Promise<Plan> {
+        const interfaces = list((await this.client.cmdb<Raw[]>('system', 'interface')).results);
+        // Not swallowed here: a network's DHCP is part of every change.
+        const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
+        const networks = interfaces.filter((raw) => this.routed(raw)).flatMap((raw) => [this.toNetwork(raw, servers), ...this.secondaryNetworks(raw)]);
+        const clients = await this.listClients();
+        const inNetwork = (n: Network) => clients.filter((c) => c.online && c.ip && n.gateway && inSubnet(ipToNumber(c.ip), n.gateway));
+        // While this server's address isn't known, any network may hold it.
+        const keeper = (n: Network) => n.protected || this.serverAddresses.length === 0;
+        const kept = (n: Network) =>
+            new NetError('PROTECTED', `'${n.name}' keeps the FortiGate or this server reachable (or MCP_SERVER_ADDRESSES isn't set, so it may), so its address and DHCP stay as they are and it stays`);
+        const ownServers = (name: string) => servers.filter((s) => text(s.interface) === name);
+        const editable = (ref: Ref) => {
+            const current = resolve(networks, ref, 'network');
+            if (current.id.includes(':secondary:')) throw new NetError('UNSUPPORTED', `'${current.name}' is a secondary subnet of an interface; change it in the FortiGate's UI`, { capability: 'networks' });
+            return { current, raw: interfaces.find((i) => text(i.name) === current.id)! };
+        };
+        const vlanOnly = (raw: Raw, current: Network, what: string) => {
+            if (text(raw.type) !== 'vlan') throw new NetError('UNSUPPORTED', `'${current.name}' is the FortiGate's port or switch '${current.id}' itself, not a VLAN; ${what} in the FortiGate's UI`, { capability: 'networks' });
+        };
+        const view = (n: Network | undefined, lease: boolean) =>
+            n === undefined ? undefined : JSON.stringify({ name: n.name, vlan: n.vlan, gateway: n.gateway, dhcp: { ...n.dhcp, ...(lease ? {} : { leaseMinutes: undefined }) } });
+
+        let steps: Plan['steps'];
+        let effects: string[];
+        let wouldLockOut: Client[] = [];
+        let users: string[] = [];
+        let execute: () => Promise<ApplyResult>;
+
+        if (change.op === 'create') {
+            const value = change.value;
+            if (value.purpose !== 'normal') throw new NetError('UNSUPPORTED', `A ${value.purpose} network can't be made on the FortiGate through the tools; every network here is routed`, { capability: 'networks.guestPurpose' });
+            if (value.isolated) {
+                throw new NetError('UNSUPPORTED', 'A FortiGate network reaches nothing until a policy allows it; leave isolated off and add only the rules wanted (net_createRule)', { capability: 'networks.isolation' });
+            }
+            if (value.ipv6) throw new NetError('UNSUPPORTED', "IPv6 on a network can't be set through the tools on the FortiGate", { capability: 'networks.ipv6' });
+            const name = checkAlias(value.name);
+            const vlan = checkVlan(value.vlan);
+            const gateway = checkGateway(value.gateway ?? '');
+            const parent = lanParent(interfaces);
+            const parentName = text(parent.name);
+            const ifname = vlanInterfaceName(vlan);
+            if (interfaces.some((i) => text(i.name).toLowerCase() === ifname)) throw new NetError('EXISTS', `The FortiGate already has an interface named '${ifname}'`);
+            const twin = interfaces.find((i) => text(i.type) === 'vlan' && text(i.interface) === parentName && Number(i.vlanid) === vlan);
+            if (twin) throw new NetError('EXISTS', `VLAN ${vlan} is already on '${parentName}' (interface '${text(twin.name)}')`);
+            checkNetworkUnique({ name, vlan }, networks);
+            checkFree(gateway, interfaces);
+            const dhcp = value.dhcp ? dhcpServerFields(gateway, value.dhcp) : undefined;
+            const body: Raw = { name: ifname, vdom: text(parent.vdom) || 'root', type: 'vlan', interface: parentName, vlanid: vlan, ip: fortiAddress(gateway), allowaccess: NEW_NETWORK_ACCESS, role: 'lan', alias: name };
+            const serverBody: Raw | undefined = dhcp ? { status: 'enable', interface: ifname, 'dns-service': 'default', ...dhcp } : undefined;
+            const range = value.dhcp?.range;
+            steps = [
+                { action: 'create', object: INTERFACE_OBJECT, name: ifname, detail: `'${name}', VLAN ${vlan} on ${parentName}, ${gateway}` },
+                ...(serverBody ? [{ action: 'create' as const, object: DHCP_SERVER_OBJECT, name: ifname, detail: `${range!.from}-${range!.to}` }] : []),
+            ];
+            effects = [
+                `Network '${name}' (interface ${ifname}) on VLAN ${vlan}, ${gateway}, carried tagged by every port of '${parentName}'. DHCP ${serverBody ? `hands out ${range!.from}-${range!.to}` : 'off'}.`,
+                'The FortiGate answers ping on it and nothing else: it is not administered from there.',
+                'Nothing passes between it and the other networks or the internet until a policy allows it (net_createRule).',
+            ];
+            const knownServers = new Set(servers.map((s) => text(s.id)));
+            const ours = (raw: Raw) => text(raw.type) === 'vlan' && text(raw.interface) === parentName && Number(raw.vlanid) === vlan && toCidr(raw.ip) === toCidr(body.ip);
+            execute = async () => {
+                let stored: 'no' | 'yes' | 'maybe' = 'no';
+                let serverUnsure = false;
+                try {
+                    try {
+                        await this.send(() => this.client.cmdbWrite('POST', ['system', 'interface'], body), 'the new network', 'net_listNetworks');
+                        stored = 'yes';
+                    } catch (error) {
+                        if (error instanceof FortiGateError && error.maybeDone) stored = 'maybe';
+                        throw error;
+                    }
+                    if (serverBody) {
+                        try {
+                            await this.send(() => this.client.cmdbWrite('POST', ['system.dhcp', 'server'], serverBody), "the new network's DHCP server", 'net_listNetworks');
+                        } catch (error) {
+                            serverUnsure = error instanceof FortiGateError && error.maybeDone;
+                            throw error;
+                        }
+                    }
+                } catch (error) {
+                    if (stored === 'no') throw error;
+                    if (!(await this.undoNetwork(ifname, ours, knownServers))) {
+                        throw new NetError('CONFLICT', `Creating network '${name}' failed halfway and what it made couldn't all be removed again: interface ${ifname} and its DHCP server may be left. Check net_listNetworks.`);
+                    }
+                    if (stored === 'maybe' || serverUnsure) {
+                        throw new FortiGateError(`The FortiGate stopped answering while network '${name}' was being made; nothing of it was kept (what was stored is removed again). Plan it again.`, 'unreachable');
+                    }
+                    throw error;
+                }
+                const expected = this.toNetwork(body, serverBody ? [serverBody] : []);
+                return await this.networkReadBack(ifname, networks, (found) => view(found, value.dhcp?.leaseMinutes !== undefined) === view(expected, value.dhcp?.leaseMinutes !== undefined));
+            };
+        } else if (change.op === 'delete') {
+            const { current, raw } = editable(change.ref);
+            vlanOnly(raw, current, 'remove it');
+            if (keeper(current)) throw kept(current);
+            const own = ownServers(current.id);
+            users = await this.networkUsers(current.id, raw, own);
+            if (users.length) throw new NetError('IN_USE', `'${current.name}' is still used by ${users.join(', ')}; remove those first`, { users });
+            wouldLockOut = inNetwork(current);
+            steps = [
+                ...own.map((s) => ({ action: 'delete' as const, object: DHCP_SERVER_OBJECT, name: current.id, detail: `DHCP server ${text(s.id)}` })),
+                { action: 'delete', object: INTERFACE_OBJECT, name: current.id, detail: `'${current.name}', VLAN ${current.vlan}` },
+            ];
+            effects = [`Network '${current.name}' (interface ${current.id}, VLAN ${current.vlan}, ${current.gateway}) is removed${own.length ? ', with its DHCP server' : ''}.`];
+            execute = async () => {
+                const removed: Raw[] = [];
+                try {
+                    for (const s of own) {
+                        await this.send(() => this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]), "the removal of the network's DHCP server", 'net_listNetworks');
+                        removed.push(s);
+                    }
+                    await this.send(() => this.client.cmdbWrite('DELETE', ['system', 'interface', current.id]), 'the removal of the network', 'net_listNetworks');
+                } catch (error) {
+                    // What may have been done is left as it is; what surely wasn't is put back.
+                    if (error instanceof FortiGateError && error.maybeDone) {
+                        if (!removed.length) throw error;
+                        throw new NetError('CONFLICT', `Removing network '${current.name}' stopped halfway: its DHCP server is removed, and the network may or may not be. Check net_listNetworks.`);
+                    }
+                    if (await this.restoreServers(removed)) throw error;
+                    throw new NetError('CONFLICT', `Removing network '${current.name}' failed, and its DHCP server, already removed, couldn't be put back. Check net_listNetworks.`);
+                }
+                return await this.networkReadBack(current.id, networks.filter((n) => n.id !== current.id && !n.id.startsWith(`${current.id}:secondary:`)), (found) => found === undefined);
+            };
+        } else if (change.op === 'update') {
+            const { current, raw } = editable(change.value.ref);
+            const set = change.value.set;
+            if (set.purpose !== undefined && set.purpose !== current.purpose) throw new NetError('UNSUPPORTED', "A network's type can't be changed on the FortiGate", { capability: 'networks.guestPurpose' });
+            if (set.isolated) {
+                throw new NetError('UNSUPPORTED', 'A FortiGate network reaches nothing until a policy allows it; remove the rules that let it out instead (net_deleteRule)', { capability: 'networks.isolation' });
+            }
+            if (set.ipv6) throw new NetError('UNSUPPORTED', "IPv6 on a network can't be set through the tools on the FortiGate", { capability: 'networks.ipv6' });
+            if (set.vlan !== undefined && set.vlan !== current.vlan) {
+                throw new NetError('UNSUPPORTED', "FortiOS can't change a VLAN's id once it is made; remove the network and create it again", { capability: 'networks.vlan' });
+            }
+            const name = set.name === undefined ? undefined : checkAlias(set.name);
+            const gateway = set.gateway === undefined ? current.gateway! : toCidr(fortiAddress(checkGateway(set.gateway)))!;
+            const moves = gateway !== current.gateway;
+            const own = ownServers(current.id);
+            if (moves) {
+                vlanOnly(raw, current, 'change its address');
+                if (keeper(current)) throw kept(current);
+                if (list(raw.secondaryip).length) throw new NetError('UNSUPPORTED', `'${current.name}' has secondary subnets; change its address in the FortiGate's UI`, { capability: 'networks' });
+                checkFree(gateway, interfaces, current.id);
+                users = await this.networkUsers(current.id, raw, own);
+                if (users.length) throw new NetError('IN_USE', `'${current.name}' is still used by ${users.join(', ')}; its address can't change while they refer to it`, { users });
+                wouldLockOut = inNetwork(current);
+            }
+            if (set.dhcp && keeper(current)) throw kept(current);
+            if ((set.dhcp || moves) && own.length > 1) {
+                throw new NetError('UNSUPPORTED', `'${current.name}' has several DHCP servers (${own.map((s) => text(s.id)).join(', ')}); change its DHCP in the FortiGate's UI`, { capability: 'networks' });
+            }
+            const server = own[0];
+            if (name !== undefined) checkNetworkUnique({ name }, networks.filter((n) => n.id !== current.id));
+            const [address, mask] = fortiAddress(gateway).split(' ');
+            let serverPatch: Raw = {};
+            let serverPost: Raw | undefined;
+            if (set.dhcp) {
+                const fields = dhcpServerFields(gateway, set.dhcp);
+                if (fields && server && list(server['ip-range']).length > 1) {
+                    throw new NetError('UNSUPPORTED', `The DHCP server on '${current.name}' hands out several ranges; change it in the FortiGate's UI`, { capability: 'networks' });
+                }
+                if (fields && server) serverPatch = { status: 'enable', ...fields };
+                else if (fields) serverPost = { status: 'enable', interface: current.id, 'dns-service': 'default', ...fields };
+                else if (server) serverPatch = { status: 'disable', ...(moves ? { 'default-gateway': address, netmask: mask } : {}) };
+            } else if (moves && server) {
+                if (text(server.status) !== 'disable') throw new NetError('INVALID', `Give the DHCP range for ${gateway} too; the old one would be outside it`);
+                serverPatch = { 'default-gateway': address, netmask: mask };
+            }
+            // Only what differs is written.
+            const ifacePatch: Raw = { ...(name !== undefined && name !== text(raw.alias) ? { alias: name } : {}), ...(moves ? { ip: fortiAddress(gateway) } : {}) };
+            const rangeOf = (v: unknown) => list(v).map((r) => [text(r['start-ip']), text(r['end-ip'])]);
+            for (const key of Object.keys(serverPatch)) {
+                const same = key === 'ip-range' ? JSON.stringify(rangeOf(serverPatch[key])) === JSON.stringify(rangeOf(server![key])) : text(serverPatch[key]) === text(server![key]);
+                if (same) delete serverPatch[key];
+            }
+            if (!Object.keys(ifacePatch).length && !Object.keys(serverPatch).length && !serverPost) throw new NetError('INVALID', `Nothing to change on network '${current.name}'`);
+            const after = name ?? current.name;
+            steps = [
+                ...(Object.keys(ifacePatch).length ? [{ action: 'update' as const, object: INTERFACE_OBJECT, name: current.id, detail: `'${after}', ${gateway}` }] : []),
+                ...(Object.keys(serverPatch).length ? [{ action: 'update' as const, object: DHCP_SERVER_OBJECT, name: current.id, detail: `DHCP server ${text(server!.id)}` }] : []),
+                ...(serverPost ? [{ action: 'create' as const, object: DHCP_SERVER_OBJECT, name: current.id }] : []),
+            ];
+            const dhcpAfter = set.dhcp ? (set.dhcp.enabled ? `hands out ${set.dhcp.range?.from}-${set.dhcp.range?.to}` : 'off') : undefined;
+            effects = [
+                `Network '${current.name}' becomes '${after}', ${gateway}${dhcpAfter ? `, DHCP ${dhcpAfter}` : ''}.`,
+                ...(moves ? ['Devices on it need a new address; the FortiGate answers on the new one at once.'] : []),
+            ];
+            const expectedServers = server ? [{ ...server, ...serverPatch }, ...servers.filter((s) => s !== server)] : serverPost ? [serverPost] : [];
+            const expected = this.toNetwork({ ...raw, ...ifacePatch }, expectedServers);
+            // A new DHCP server without a lease given gets FortiOS's own.
+            const lease = !(serverPost && set.dhcp?.leaseMinutes === undefined);
+            execute = async () => {
+                let ifaceDone = false;
+                try {
+                    if (Object.keys(ifacePatch).length) {
+                        await this.send(() => this.client.cmdbWrite('PUT', ['system', 'interface', current.id], ifacePatch), 'the network change', 'net_listNetworks');
+                        ifaceDone = true;
+                    }
+                    if (Object.keys(serverPatch).length) await this.send(() => this.client.cmdbWrite('PUT', ['system.dhcp', 'server', text(server!.id)], serverPatch), "the network's DHCP change", 'net_listNetworks');
+                    if (serverPost) await this.send(() => this.client.cmdbWrite('POST', ['system.dhcp', 'server'], serverPost), "the network's new DHCP server", 'net_listNetworks');
+                } catch (error) {
+                    if (!ifaceDone) throw error;
+                    if (error instanceof FortiGateError && error.maybeDone) {
+                        throw new NetError('CONFLICT', `Changing network '${current.name}' stopped halfway: the network is changed, and its DHCP change may or may not be stored. Check net_listNetworks.`);
+                    }
+                    // The DHCP change surely failed: the network goes back to how it was.
+                    try {
+                        await this.client.cmdbWrite('PUT', ['system', 'interface', current.id], Object.fromEntries(Object.keys(ifacePatch).map((key) => [key, raw[key] ?? ''])));
+                    } catch {
+                        throw new NetError('CONFLICT', `Changing network '${current.name}' failed halfway: the network is changed but its DHCP isn't, and it couldn't be put back. Check net_listNetworks.`);
+                    }
+                    throw error;
+                }
+                return await this.networkReadBack(current.id, networks.filter((n) => n.id !== current.id), (found) => view(found, lease) === view(expected, lease));
+            };
+        } else {
+            throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY, { capability: 'networks' });
+        }
+
+        const basisOf = {
+            change,
+            controller: this.id,
+            interfaces: withoutSecrets(interfaces),
+            servers: withoutSecrets(servers),
+            users,
+            server: this.serverAddresses,
+            lockOut: wouldLockOut.map((c) => `${c.mac}@${c.ip ?? ''}`).sort(),
+        };
+        const plan: Plan = {
+            change,
+            vendor: 'fortigate',
+            steps,
+            effects,
+            wouldLockOut,
+            basis: createHash('sha256').update(JSON.stringify(basisOf)).digest('hex').slice(0, 16),
+        };
+        this.executors.set(plan, execute);
+        return plan;
+    }
+
+    /**
+     * What keeps a network in use (FortiOS's own list of what refers to the interface), but its own DHCP
+     * servers, which go with it; their reservations, and secondary subnets, do keep it. A FortiGate that
+     * doesn't say is refused: it can't be told.
+     */
+    private async networkUsers(name: string, raw: Raw, own: Raw[]): Promise<string[]> {
+        let usage: unknown;
+        try {
+            usage = ((await this.client.monitor<Raw>('system', 'object', 'usage', { q_path: 'system', q_name: 'interface', mkey: name })).results ?? {}).currently_using;
+        } catch (error) {
+            if (!(error instanceof FortiGateError && (error.kind === 'forbidden' || error.kind === 'notFound'))) throw error;
+        }
+        if (!Array.isArray(usage)) {
+            throw new NetError('UNSUPPORTED', `The FortiGate doesn't say what uses '${name}' (its API profile may not read that), so it is left as it is`, { capability: 'networks' });
+        }
+        const policies = list((await this.client.cmdb<Raw[]>('firewall', 'policy')).results);
+        const users = usersOf(list(usage), own.map((s) => text(s.id)), policies);
+        for (const s of own) for (const entry of list(s['reserved-address'])) users.push(`the DHCP entry for ${macOf(entry.mac) ?? text(entry.ip)}`);
+        for (const sec of list(raw.secondaryip)) users.push(`its secondary subnet ${toCidr(sec.ip) ?? text(sec.id)}`);
+        return users;
+    }
+
+    /** Puts DHCP servers back as they were read; true when all are. */
+    private async restoreServers(removed: Raw[]): Promise<boolean> {
+        try {
+            for (const s of removed) await this.client.cmdbWrite('POST', ['system.dhcp', 'server'], restorable(s) as Raw);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Removes a network a create couldn't finish: the DHCP servers on its interface that weren't there
+     * before, then the interface, when it is the one written. True when nothing of it is left.
+     */
+    private async undoNetwork(name: string, ours: (raw: Raw) => boolean, knownServers: Set<string>): Promise<boolean> {
+        try {
+            const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
+            for (const s of servers) if (text(s.interface) === name && !knownServers.has(text(s.id))) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
+            const found = list((await this.client.cmdb<Raw[]>('system', 'interface')).results).find((i) => text(i.name) === name);
+            if (found === undefined) return true;
+            if (!ours(found)) return false;
+            await this.client.cmdbWrite('DELETE', ['system', 'interface', name]);
+            return !list((await this.client.cmdb<Raw[]>('system', 'interface')).results).some((i) => text(i.name) === name);
+        } catch {
+            return false;
+        }
+    }
+
+    /** Reads the networks back after a write: the one changed as expected, every other as it was. */
+    private async networkReadBack(id: string, others: Network[], check: (found: Network | undefined) => boolean): Promise<ApplyResult> {
+        let after: Network[];
+        try {
+            after = await this.listNetworks();
+        } catch {
+            return { applied: true, owned: [], warnings: ['The FortiGate accepted the network change, but reading it back failed; check it with net_listNetworks.'] };
+        }
+        const found = after.find((n) => n.id === id);
+        const rest = after.filter((n) => n.id !== id && !n.id.startsWith(`${id}:secondary:`));
+        const keptOthers = rest.length === others.filter((n) => !n.id.startsWith(`${id}:secondary:`)).length && others.every((n) => n.id.startsWith(`${id}:secondary:`) || JSON.stringify(rest.find((o) => o.id === n.id)) === JSON.stringify(n));
+        if (!check(found) || !keptOthers) throw new NetError('CONFLICT', 'The FortiGate accepted the network change but shows something else now; check it with net_listNetworks.');
+        return { applied: true, ...(found ? { object: found } : {}), owned: [] };
     }
 
     /**

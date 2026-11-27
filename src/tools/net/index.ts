@@ -294,6 +294,7 @@ export function registerNetTools(target: McpServer, controllers: NetworkControll
         {
             description:
                 'Create a network (VLAN) on the gateway: VLAN id, gateway address with prefix, DHCP range. Refuses a VLAN, name or subnet already in use.' +
+                " On a FortiGate it is a VLAN on the LAN interface, tagged on all its ports, reaching nothing until a rule allows it." +
                 CONFIRM,
             inputSchema: createNetworkSchema,
         },

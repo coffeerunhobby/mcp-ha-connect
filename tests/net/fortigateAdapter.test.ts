@@ -443,7 +443,7 @@ describe('FortiGateNetworkController (read-only)', () => {
         expect((await adapter.listFirmware())[0].available).toBeUndefined();
     });
 
-    it('has no Wi-Fi, port profiles or mDNS repeater, and every capability but reservations and rules is unsupported', async () => {
+    it('has no Wi-Fi, port profiles or mDNS repeater, and every capability but networks, reservations and rules is unsupported', async () => {
         const { adapter } = controller();
         expect(await adapter.listWifi()).toEqual([]);
         expect(await adapter.listPortProfiles()).toEqual([]);
@@ -452,16 +452,17 @@ describe('FortiGateNetworkController (read-only)', () => {
         expect(caps.vendor).toBe('fortigate');
         expect(caps.reservations).toBe('native');
         expect(caps.rules).toEqual({ between: 'native', toInternet: 'native', deviceMatch: 'unsupported', wifiMatch: 'unsupported', stateful: 'native', schedule: 'unsupported' });
-        expect(JSON.stringify({ ...caps, reservations: 'x', rules: 'x' })).not.toMatch(/native|emulated/);
+        expect(caps.networks).toEqual({ create: 'native', isolation: 'unsupported', ipv6: 'unsupported', guestPurpose: 'unsupported' });
+        expect(JSON.stringify({ ...caps, networks: 'x', reservations: 'x', rules: 'x' })).not.toMatch(/native|emulated/);
         expect(adapter.id).toBe('fortigate:192.168.0.126');
     });
 
-    it('refuses every change but reservations and rules without calling the FortiGate', async () => {
+    it('refuses every change but networks, reservations and rules without calling the FortiGate', async () => {
         const { adapter, calls } = controller();
-        const change = { op: 'delete', kind: 'network', ref: { id: 'lan' } } as const;
+        const change = { op: 'assign', kind: 'port', port: { device: { id: 'fortigate' }, port: 1 }, networks: { tagged: 'none' } } as const;
         const plan = adapter.plan(change);
         await expect(plan).rejects.toBeInstanceOf(NetError);
-        await expect(plan).rejects.toMatchObject({ code: 'UNSUPPORTED', details: { capability: 'network' } });
+        await expect(plan).rejects.toMatchObject({ code: 'UNSUPPORTED', details: { capability: 'port' } });
         await expect(adapter.apply({ change, vendor: 'fortigate', steps: [], effects: [], wouldLockOut: [], basis: 'x' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
         expect(calls).toEqual([]);
     });
