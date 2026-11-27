@@ -855,6 +855,8 @@ export class FortiGateNetworkController implements NetworkController {
                     if (Object.keys(serverPatch).length) await this.send(() => this.client.cmdbWrite('PUT', ['system.dhcp', 'server', text(server!.id)], serverPatch), "the network's DHCP change", 'net_listNetworks');
                     if (serverPost) await this.send(() => this.client.cmdbWrite('POST', ['system.dhcp', 'server'], serverPost), "the network's new DHCP server", 'net_listNetworks');
                 } catch (error) {
+                    // Nothing was written before this step: a refusal is the answer, and a write without an answer
+                    // already says it may or may not be stored (send), as every single FortiGate write does.
                     if (!ifaceDone) throw error;
                     if (error instanceof FortiGateError && error.maybeDone) {
                         throw new NetError('CONFLICT', `Changing network '${current.name}' stopped halfway: the network is changed, and its DHCP change may or may not be stored. Check net_listNetworks.`);

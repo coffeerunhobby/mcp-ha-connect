@@ -920,6 +920,18 @@ describe('FortiGate networks: update', () => {
         expect(f.state.servers.some((s) => s.interface === 'vlan30')).toBe(false);
     });
 
+    it('a DHCP-only change without an answer says it may or may not be stored', async () => {
+        const f = fortigate();
+        await run(f, create({ dhcp: { enabled: false } }));
+        f.hooks.loseAnswer = () => lost();
+        await expect(run(f, update('Guests', { dhcp: { enabled: true, range: { from: '192.168.30.5', to: '192.168.30.9' } } }))).rejects.toThrow(
+            "The FortiGate stopped answering while the network's new DHCP server was being sent, so it may or may not be stored; check net_listNetworks before trying again."
+        );
+        const g = await withGuests();
+        g.hooks.loseAnswer = () => lost();
+        await expect(run(g, update('Guests', { dhcp: { enabled: false } }))).rejects.toThrow(/the network's DHCP change was being sent, so it may or may not be stored/);
+    });
+
     it('a DHCP change lost or not put back, or the network change refused, says what happened', async () => {
         const f = await withGuests();
         f.hooks.failWrite = (w) => (w.segments[0] === 'system.dhcp' ? lost() : undefined);
