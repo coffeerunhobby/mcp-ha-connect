@@ -207,7 +207,7 @@ export class FortiGateNetworkController implements NetworkController {
         const server = dhcpServers.find((s) => text(s.interface) === name);
         const range = list(server?.['ip-range'])[0];
         const lease = Number(server?.['lease-time']);
-        const dns = server && text(server['dns-service']) === 'specify' ? [server['dns-server1'], server['dns-server2'], server['dns-server3']].map(text).filter((v) => v && v !== '0.0.0.0') : [];
+        const dns = server && text(server['dns-service']) === 'specify' ? [server['dns-server1'], server['dns-server2'], server['dns-server3'], server['dns-server4']].map(text).filter((v) => v && v !== '0.0.0.0') : [];
         const vlan = text(raw.type) === 'vlan' ? Number(raw.vlanid) : 1;
         const host = ((): number | undefined => {
             try {
@@ -667,7 +667,6 @@ export class FortiGateNetworkController implements NetworkController {
         let steps: Plan['steps'];
         let effects: string[];
         let wouldLockOut: Client[] = [];
-        let users: string[] = [];
         let execute: () => Promise<ApplyResult>;
 
         if (change.op === 'create') {
@@ -701,7 +700,6 @@ export class FortiGateNetworkController implements NetworkController {
                 'The FortiGate answers ping on it and nothing else: it is not administered from there.',
                 'Nothing passes between it and the other networks or the internet until a policy allows it (net_createRule).',
             ];
-            const knownServers = new Set(servers.map((s) => text(s.id)));
             const ours = (raw: Raw) => text(raw.type) === 'vlan' && text(raw.interface) === parentName && Number(raw.vlanid) === vlan && toCidr(raw.ip) === toCidr(body.ip);
             execute = async () => {
                 let stored: 'no' | 'yes' | 'maybe' = 'no';
@@ -724,7 +722,7 @@ export class FortiGateNetworkController implements NetworkController {
                     }
                 } catch (error) {
                     if (stored === 'no') throw error;
-                    if (!(await this.undoNetwork(ifname, ours, knownServers))) {
+                    if (!(await this.undoNetwork(ifname, ours))) {
                         throw new NetError('CONFLICT', `Creating network '${name}' failed halfway and what it made couldn't all be removed again: interface ${ifname} and its DHCP server may be left. Check net_listNetworks.`);
                     }
                     if (stored === 'maybe' || serverUnsure) {
@@ -740,7 +738,7 @@ export class FortiGateNetworkController implements NetworkController {
             vlanOnly(raw, current, 'remove it');
             if (keeper(current)) throw kept(current);
             const own = ownServers(current.id);
-            users = await this.networkUsers(current.id, raw, own);
+            const users = await this.networkUsers(current.id, raw, own);
             if (users.length) throw new NetError('IN_USE', `'${current.name}' is still used by ${users.join(', ')}; remove those first`, { users });
             wouldLockOut = inNetwork(current);
             steps = [
@@ -787,7 +785,7 @@ export class FortiGateNetworkController implements NetworkController {
                 if (keeper(current)) throw kept(current);
                 if (list(raw.secondaryip).length) throw new NetError('UNSUPPORTED', `'${current.name}' has secondary subnets; change its address in the FortiGate's UI`, { capability: 'networks' });
                 checkFree(gateway, interfaces, current.id);
-                users = await this.networkUsers(current.id, raw, own);
+                const users = await this.networkUsers(current.id, raw, own);
                 if (users.length) throw new NetError('IN_USE', `'${current.name}' is still used by ${users.join(', ')}; its address can't change while they refer to it`, { users });
                 wouldLockOut = inNetwork(current);
             }
@@ -868,7 +866,6 @@ export class FortiGateNetworkController implements NetworkController {
             controller: this.id,
             interfaces: withoutSecrets(interfaces),
             servers: withoutSecrets(servers),
-            users,
             server: this.serverAddresses,
             lockOut: wouldLockOut.map((c) => `${c.mac}@${c.ip ?? ''}`).sort(),
         };
@@ -917,13 +914,14 @@ export class FortiGateNetworkController implements NetworkController {
     }
 
     /**
-     * Removes a network a create couldn't finish: the DHCP servers on its interface that weren't there
-     * before, then the interface, when it is the one written. True when nothing of it is left.
+     * Removes a network a create couldn't finish: the DHCP servers on its interface (the plan saw no
+     * interface of that name, and a server can't name a missing one, so they are this attempt's), then
+     * the interface, when it is the one written. True when nothing of it is left.
      */
-    private async undoNetwork(name: string, ours: (raw: Raw) => boolean, knownServers: Set<string>): Promise<boolean> {
+    private async undoNetwork(name: string, ours: (raw: Raw) => boolean): Promise<boolean> {
         try {
             const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
-            for (const s of servers) if (text(s.interface) === name && !knownServers.has(text(s.id))) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
+            for (const s of servers) if (text(s.interface) === name) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
             const found = list((await this.client.cmdb<Raw[]>('system', 'interface')).results).find((i) => text(i.name) === name);
             if (found === undefined) return true;
             if (!ours(found)) return false;

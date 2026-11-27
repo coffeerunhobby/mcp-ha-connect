@@ -25,7 +25,7 @@ const names = (v: unknown) => (Array.isArray(v) ? (v as Array<{ name: string }>)
 
 /** A FortiGate holding fx's interfaces, DHCP servers and policies; writes change them. */
 function fortigate(
-    options: { interfaces?: Raw[]; servers?: Raw[]; serverHosts?: string[]; readOnly?: boolean; arp?: Raw[]; usage?: 'forbidden' | 'missing' } = {}
+    options: { interfaces?: Raw[]; servers?: Raw[]; serverHosts?: string[]; readOnly?: boolean; arp?: Raw[]; leases?: Raw[]; usage?: 'forbidden' | 'missing' } = {}
 ) {
     const state = {
         interfaces: clone(options.interfaces ?? fx.interfaces),
@@ -84,7 +84,7 @@ function fortigate(
         },
         monitor: async (path: string, name: string, action?: string, query?: Record<string, string>) => {
             const key = `${path}/${name}${action ? `/${action}` : ''}`;
-            if (key === 'system/dhcp') return { results: clone(fx.dhcpLeases) };
+            if (key === 'system/dhcp') return { results: clone(options.leases ?? fx.dhcpLeases) };
             if (key === 'system/status') return { results: fx.systemStatus, serial: 'FGT80FTK00000001' };
             if (key === 'system/interface') return { results: clone(fx.liveInterfaces) };
             if (key === 'network/arp') return { results: clone(options.arp ?? fx.arp) };
@@ -228,7 +228,7 @@ describe('FortiGate networks: helpers', () => {
             netmask: '255.255.255.0',
             'ip-range': [{ 'start-ip': '192.168.30.100', 'end-ip': '192.168.30.200' }],
         });
-        expect(dhcpServerFields('192.168.30.1/24', { enabled: true, range, leaseMinutes: 5, dns: ['9.9.9.9'] })).toMatchObject({ 'lease-time': 300, 'dns-service': 'specify', 'dns-server1': '9.9.9.9', 'dns-server2': '0.0.0.0' });
+        expect(dhcpServerFields('192.168.30.1/24', { enabled: true, range, leaseMinutes: 5, dns: ['9.9.9.9'] })).toMatchObject({ 'lease-time': 300, 'dns-service': 'specify', 'dns-server1': '9.9.9.9', 'dns-server2': '0.0.0.0', 'dns-server3': '0.0.0.0', 'dns-server4': '0.0.0.0' });
         expect(dhcpServerFields('192.168.30.1/24', { enabled: true, range, dns: ['9.9.9.9', '1.1.1.1'] })).toMatchObject({ 'dns-server2': '1.1.1.1' });
         expect(dhcpServerFields('192.168.30.1/24', { enabled: true, range, dns: [] })).toMatchObject({ 'dns-service': 'default' });
         expect(dhcpServerFields('192.168.30.1/24', { enabled: true, range, leaseMinutes: 10080 })).toMatchObject({ 'lease-time': 604800 });
@@ -418,18 +418,40 @@ describe('FortiGate networks: create', () => {
     });
 
     it('never removes an interface of that name that isn\'t the one written', async () => {
+        // Someone else's vlan30 now: on another VLAN, another parent or another address.
+        for (const other of [{ vlanid: 99 }, { interface: 'dmz' }, { ip: '192.168.30.2 255.255.255.0' }, { ip: '192.168.30.1 255.255.255.128' }]) {
+            const f = fortigate();
+            f.hooks.loseAnswer = (w, n) => {
+                if (n !== 0) return undefined;
+                f.state.interfaces = f.state.interfaces.map((i) => (i.name === 'vlan30' ? { ...i, ...other } : i));
+                return lost();
+            };
+            const e = await refused(run(f, create()));
+            expect(e.code).toBe('CONFLICT');
+            expect(e.message).toMatch(/may be left/);
+            expect(f.state.interfaces.some((i) => i.name === 'vlan30')).toBe(true);
+            expect(f.writes.filter((w) => w.method === 'DELETE')).toEqual([]);
+        }
+    });
+
+    it('the undo removes only DHCP servers on the new interface, and checks the interface is gone', async () => {
+        // One someone adds on iot meanwhile stays.
         const f = fortigate();
-        f.hooks.loseAnswer = (w, n) => {
-            if (n !== 0) return undefined;
-            // Someone else's vlan30 now, on another VLAN.
-            f.state.interfaces = f.state.interfaces.map((i) => (i.name === 'vlan30' ? { ...i, vlanid: 99 } : i));
+        f.hooks.loseAnswer = (w) => {
+            if (!(w.method === 'POST' && w.segments[0] === 'system.dhcp')) return undefined;
+            f.state.servers.push({ id: 9, status: 'enable', interface: 'iot', 'ip-range': [], 'reserved-address': [] });
             return lost();
         };
-        const e = await refused(run(f, create()));
-        expect(e.code).toBe('CONFLICT');
-        expect(e.message).toMatch(/may be left/);
-        expect(f.state.interfaces.some((i) => i.name === 'vlan30')).toBe(true);
-        expect(f.writes.filter((w) => w.method === 'DELETE')).toEqual([]);
+        await expect(run(f, create())).rejects.toThrow(/nothing of it was kept/);
+        expect(f.state.servers.map((s) => s.id).sort()).toEqual([1, 2, 9]);
+        expect(f.writes.filter((w) => w.method === 'DELETE').map((w) => w.segments.join('/'))).toEqual(['system.dhcp/server/3', 'system/interface/vlan30']);
+        // An interface still there after its removal: not undone.
+        const g = fortigate();
+        g.hooks.failWrite = (w) => (w.segments[0] === 'system.dhcp' ? new FortiGateError('refused') : undefined);
+        g.hooks.tamper = (w) => {
+            if (w.method === 'DELETE' && w.segments[1] === 'interface') g.state.interfaces.push({ ...BODY, status: 'up' });
+        };
+        expect((await refused(run(g, create()))).code).toBe('CONFLICT');
     });
 
     it('a half-made network that can\'t be removed again is a CONFLICT naming what may be left', async () => {
@@ -466,6 +488,19 @@ describe('FortiGate networks: create', () => {
             if (w.segments[0] === 'system.dhcp') h.state.interfaces = h.state.interfaces.map((i) => (i.name === 'iot' ? { ...i, alias: 'changed' } : i));
         };
         expect((await refused(run(h, create()))).message).toMatch(/shows something else/);
+        // A lease given is read back; one stored otherwise is a CONFLICT.
+        const k = fortigate();
+        k.hooks.tamper = (w) => {
+            if (w.segments[0] === 'system.dhcp') k.state.servers = k.state.servers.map((s) => (s.interface === 'vlan30' ? { ...s, 'lease-time': 600 } : s));
+        };
+        const range = { from: '192.168.30.100', to: '192.168.30.200' };
+        expect((await refused(run(k, create({ dhcp: { enabled: true, range, leaseMinutes: 60 } })))).code).toBe('CONFLICT');
+        // Another network that appears meanwhile.
+        const m = fortigate();
+        m.hooks.tamper = (w) => {
+            if (w.segments[0] === 'system.dhcp') m.state.interfaces.push({ name: 'vlan40', type: 'vlan', role: 'lan', interface: 'lan', vlanid: 40, ip: '192.168.40.1 255.255.255.0' });
+        };
+        expect((await refused(run(m, create()))).code).toBe('CONFLICT');
     });
 
     it('the basis stays the same while nothing changes, though FortiOS re-encrypts its secrets on every read', async () => {
@@ -558,6 +593,20 @@ describe('FortiGate networks: delete', () => {
         const u = await refused(unknown.adapter.plan(remove('Guests')));
         expect(u.code).toBe('PROTECTED');
         expect(u.message).toMatch(/MCP_SERVER_ADDRESSES isn't set/);
+    });
+
+    it('a lease of a device not online cuts nobody off', async () => {
+        const f = await withGuests({ leases: [...fx.dhcpLeases, { ip: '192.168.30.120', mac: '02:00:00:00:00:30', interface: 'vlan30', status: 'leased' }] });
+        expect((await f.adapter.plan(remove('Guests'))).wouldLockOut).toEqual([]);
+    });
+
+    it('a device coming online after the dry run is a CONFLICT, even with allowLockout', async () => {
+        const arp = [...fx.arp, { ip: '192.168.30.120', mac: '02:00:00:00:00:30', interface: 'vlan30' }];
+        const f = await withGuests({ arp });
+        const plan = await f.adapter.plan(remove('Guests'));
+        arp.push({ ip: '192.168.30.121', mac: '02:00:00:00:00:31', interface: 'vlan30' });
+        expect((await refused(f.adapter.apply(plan, { allowLockout: true }))).code).toBe('CONFLICT');
+        expect(f.writes).toEqual([]);
     });
 
     it('devices online on it need allowLockout', async () => {
@@ -695,6 +744,25 @@ describe('FortiGate networks: update', () => {
         expect((await refused(s.adapter.plan(update('Guests', { gateway: '192.168.31.1/24', dhcp: { enabled: false } })))).message).toMatch(/secondary subnets/);
     });
 
+    it('a network that may hold this server keeps its address even without DHCP', async () => {
+        const f = fortigate({ serverHosts: ['192.168.30.5'] });
+        await run(f, create({ dhcp: { enabled: false } }));
+        expect((await refused(f.adapter.plan(update('Guests', { gateway: '192.168.31.1/24' })))).code).toBe('PROTECTED');
+    });
+
+    it('a VLAN network can take a subnet overlapping its own old one', async () => {
+        const f = await withGuests();
+        const result = await run(f, update('Guests', { gateway: '192.168.30.1/25', dhcp: { enabled: true, range: { from: '192.168.30.100', to: '192.168.30.120' } } }));
+        expect((result.object as Network).gateway).toBe('192.168.30.1/25');
+    });
+
+    it('a move where several DHCP servers are is refused', async () => {
+        const f = fortigate();
+        await run(f, create({ dhcp: { enabled: false } }));
+        f.state.servers.push({ id: 8, status: 'disable', interface: 'vlan30', 'ip-range': [] }, { id: 9, status: 'disable', interface: 'vlan30', 'ip-range': [] });
+        expect((await refused(f.adapter.plan(update('Guests', { gateway: '192.168.31.1/24' })))).message).toMatch(/several DHCP servers \(8, 9\)/);
+    });
+
     it('moving one with devices online needs allowLockout', async () => {
         const f = await withGuests({ arp: [...fx.arp, { ip: '192.168.30.120', mac: '02:00:00:00:00:30', interface: 'vlan30' }] });
         const plan = await f.adapter.plan(update('Guests', { gateway: '192.168.31.1/24', dhcp: { enabled: false } }));
@@ -735,6 +803,15 @@ describe('FortiGate networks: update', () => {
         await run(f, update('iot', { dhcp: { enabled: true, range, dns: [] } }));
         expect(f.writes[0].body).toEqual({ 'dns-service': 'default' });
         expect((await f.adapter.listNetworks()).find((n) => n.id === 'iot')?.dhcp?.dns).toBeUndefined();
+    });
+
+    it('DNS given replaces every DNS server the FortiGate had, all four', async () => {
+        const four = fx.dhcpServers.map((s) => (s.id === 2 ? { ...s, status: 'enable', 'dns-server1': '1.1.1.1', 'dns-server2': '2.2.2.2', 'dns-server3': '3.3.3.3', 'dns-server4': '4.4.4.4' } : s));
+        const f = fortigate({ servers: four });
+        expect((await f.adapter.listNetworks()).find((n) => n.id === 'iot')?.dhcp?.dns).toEqual(['1.1.1.1', '2.2.2.2', '3.3.3.3', '4.4.4.4']);
+        const result = await run(f, update('iot', { dhcp: { enabled: true, range: { from: '192.168.20.10', to: '192.168.20.200' }, dns: ['9.9.9.9', '8.8.8.8'] } }));
+        expect(f.writes[0].body).toMatchObject({ 'dns-server1': '9.9.9.9', 'dns-server2': '8.8.8.8', 'dns-server3': '0.0.0.0', 'dns-server4': '0.0.0.0' });
+        expect((result.object as Network).dhcp?.dns).toEqual(['9.9.9.9', '8.8.8.8']);
     });
 
     it('never changes the DHCP of a network that may hold this server', async () => {

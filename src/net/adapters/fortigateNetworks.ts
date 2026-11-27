@@ -26,6 +26,8 @@ import { list, text, toCidr, type Raw } from './fortigateRules.js';
 export const MAX_ALIAS = 25;
 /** FortiOS takes 300 seconds or more; the shared check stops at 10080 minutes (seven days). */
 export const MIN_LEASE_MINUTES = 5;
+/** FortiOS's "no address". */
+const NONE = '0.0.0.0';
 /** What a new network answers to on the FortiGate itself: ping only, no administration. */
 export const NEW_NETWORK_ACCESS = 'ping';
 /** Interfaces a VLAN can sit on. */
@@ -94,7 +96,8 @@ export function dhcpServerFields(gateway: string, dhcp: NonNullable<Network['dhc
         netmask: mask,
         'ip-range': [{ 'start-ip': checked.range!.from, 'end-ip': checked.range!.to }],
         ...(lease !== undefined ? { 'lease-time': lease * 60 } : {}),
-        ...(dns === undefined ? {} : dns.length ? { 'dns-service': 'specify', 'dns-server1': dns[0], 'dns-server2': dns[1] ?? '0.0.0.0' } : { 'dns-service': 'default' }),
+        // FortiOS 7.4 keeps four DNS servers: the ones not given are cleared, or an old one would stay.
+        ...(dns === undefined ? {} : dns.length ? { 'dns-service': 'specify', 'dns-server1': dns[0], 'dns-server2': dns[1] ?? NONE, 'dns-server3': NONE, 'dns-server4': NONE } : { 'dns-service': 'default' }),
     };
 }
 
