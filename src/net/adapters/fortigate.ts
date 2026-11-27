@@ -748,15 +748,20 @@ export class FortiGateNetworkController implements NetworkController {
             effects = [`Network '${current.name}' (interface ${current.id}, VLAN ${current.vlan}, ${current.gateway}) is removed${own.length ? ', with its DHCP server' : ''}.`];
             execute = async () => {
                 const removed: Raw[] = [];
+                let removingServers = true;
                 try {
                     for (const s of own) {
                         await this.send(() => this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]), "the removal of the network's DHCP server", 'net_listNetworks');
                         removed.push(s);
                     }
+                    removingServers = false;
                     await this.send(() => this.client.cmdbWrite('DELETE', ['system', 'interface', current.id]), 'the removal of the network', 'net_listNetworks');
                 } catch (error) {
                     // What may have been done is left as it is; what surely wasn't is put back.
                     if (error instanceof FortiGateError && error.maybeDone) {
+                        if (removingServers) {
+                            throw new NetError('CONFLICT', `Removing network '${current.name}' stopped halfway: its DHCP server may or may not be removed; the network itself is still there. Check net_listNetworks.`);
+                        }
                         if (!removed.length) throw error;
                         throw new NetError('CONFLICT', `Removing network '${current.name}' stopped halfway: its DHCP server is removed, and the network may or may not be. Check net_listNetworks.`);
                     }
@@ -914,17 +919,18 @@ export class FortiGateNetworkController implements NetworkController {
     }
 
     /**
-     * Removes a network a create couldn't finish: the DHCP servers on its interface (the plan saw no
-     * interface of that name, and a server can't name a missing one, so they are this attempt's), then
-     * the interface, when it is the one written. True when nothing of it is left.
+     * Removes a network a create couldn't finish, only when the interface of that name is the one
+     * written: first the DHCP servers on it (the plan saw no interface of that name, and a server can't
+     * name a missing one, so they are this attempt's), then the interface. True when nothing of it is
+     * left; an interface of that name saying something else is someone else's, and nothing is removed.
      */
     private async undoNetwork(name: string, ours: (raw: Raw) => boolean): Promise<boolean> {
         try {
-            const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
-            for (const s of servers) if (text(s.interface) === name) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
             const found = list((await this.client.cmdb<Raw[]>('system', 'interface')).results).find((i) => text(i.name) === name);
             if (found === undefined) return true;
             if (!ours(found)) return false;
+            const servers = list((await this.client.cmdb<Raw[]>('system.dhcp', 'server')).results);
+            for (const s of servers) if (text(s.interface) === name) await this.client.cmdbWrite('DELETE', ['system.dhcp', 'server', text(s.id)]);
             await this.client.cmdbWrite('DELETE', ['system', 'interface', name]);
             return !list((await this.client.cmdb<Raw[]>('system', 'interface')).results).some((i) => text(i.name) === name);
         } catch {

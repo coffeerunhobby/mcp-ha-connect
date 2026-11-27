@@ -434,6 +434,20 @@ describe('FortiGate networks: create', () => {
         }
     });
 
+    it('the undo leaves the DHCP servers of an interface of that name that isn\'t the one written', async () => {
+        const f = fortigate();
+        f.hooks.loseAnswer = (w, n) => {
+            if (n !== 0) return undefined;
+            // Someone else's vlan30 and its DHCP server, instead of this one.
+            f.state.interfaces = f.state.interfaces.map((i) => (i.name === 'vlan30' ? { ...i, vlanid: 99 } : i));
+            f.state.servers.push({ id: 9, status: 'enable', interface: 'vlan30', 'ip-range': [], 'reserved-address': [] });
+            return lost();
+        };
+        expect((await refused(run(f, create()))).code).toBe('CONFLICT');
+        expect(f.state.servers.some((s) => s.id === 9)).toBe(true);
+        expect(f.writes.filter((w) => w.method === 'DELETE')).toEqual([]);
+    });
+
     it('the undo removes only DHCP servers on the new interface, and checks the interface is gone', async () => {
         // One someone adds on iot meanwhile stays.
         const f = fortigate();
@@ -647,8 +661,15 @@ describe('FortiGate networks: delete', () => {
         expect(e.message).toMatch(/its DHCP server is removed, and the network may or may not be/);
         const h = await withGuests();
         h.hooks.failWrite = (w) => (w.segments[0] === 'system.dhcp' ? lost() : undefined);
-        await expect(run(h, remove('Guests'))).rejects.toThrow(/may or may not be stored/);
+        const e2 = await refused(run(h, remove('Guests')));
+        expect(e2.code).toBe('CONFLICT');
+        expect(e2.message).toMatch(/its DHCP server may or may not be removed; the network itself is still there/);
         expect(h.writes).toHaveLength(1);
+        // Without a DHCP server, an interface removal without an answer says so.
+        const k = fortigate();
+        await run(k, create({ dhcp: { enabled: false } }));
+        k.hooks.failWrite = () => lost();
+        await expect(run(k, remove('Guests'))).rejects.toThrow(/may or may not be stored/);
     });
 
     it('a network still there after its removal, or another one changed, is a CONFLICT', async () => {
