@@ -351,11 +351,13 @@ describe('FortiGate networks: create', () => {
 
     it('refuses a name, VLAN, interface name or subnet already taken', async () => {
         const extra = { name: 'vlan31', vdom: 'root', type: 'vlan', role: 'wan', interface: 'wan2', vlanid: 31, ip: '0.0.0.0 0.0.0.0' };
-        const f = fortigate({ interfaces: [...fx.interfaces, extra] });
+        const upper = { ...extra, name: 'VLAN32', vlanid: 32 };
+        const f = fortigate({ interfaces: [...fx.interfaces, extra, upper] });
         const cases: Array<[Parameters<typeof value>[0], RegExp]> = [
             [{ name: 'home lan' }, /named 'Home LAN' already exists/],
             [{ vlan: 20 }, /VLAN 20 is already on 'lan' \(interface 'iot'\)/],
             [{ vlan: 31 }, /already has an interface named 'vlan31'/],
+            [{ vlan: 32 }, /already has an interface named 'vlan32'/],
             [{ gateway: '192.168.0.1/24' }, /overlaps 192\.168\.0\.126\/24 on the FortiGate's interface 'wan1'/],
             [{ gateway: '192.168.20.129/25' }, /overlaps 192\.168\.20\.1\/24 on the FortiGate's interface 'iot'/],
             [{ gateway: '10.0.0.1/8' }, /overlaps .* 'dmz'/],
@@ -856,6 +858,21 @@ describe('FortiGate networks: update', () => {
         await expect(run(f, update('Guests', { name: 'G2', gateway: '192.168.31.1/24', dhcp: { enabled: false } }))).rejects.toThrow(/bad/);
         expect(f.writes[2]).toEqual({ method: 'PUT', segments: ['system', 'interface', 'vlan30'], body: { alias: 'Guests', ip: '192.168.30.1 255.255.255.0' } });
         expect(f.state.interfaces.find((i) => i.name === 'vlan30')).toMatchObject({ alias: 'Guests', ip: '192.168.30.1 255.255.255.0' });
+    });
+
+    it('a new DHCP server surely refused after the rename: the name goes back, no server, the refusal comes back', async () => {
+        const f = fortigate();
+        await run(f, create({ dhcp: { enabled: false } }));
+        f.writes.length = 0;
+        f.hooks.failWrite = (w) => (w.method === 'POST' ? new FortiGateError('bad (-8)') : undefined);
+        await expect(run(f, update('Guests', { name: 'G2', dhcp: { enabled: true, range: { from: '192.168.30.5', to: '192.168.30.9' } } }))).rejects.toThrow(/^bad/);
+        expect(f.writes.map((w) => [w.method, w.segments.join('/')])).toEqual([
+            ['PUT', 'system/interface/vlan30'],
+            ['POST', 'system.dhcp/server'],
+            ['PUT', 'system/interface/vlan30'],
+        ]);
+        expect(f.state.interfaces.find((i) => i.name === 'vlan30')?.alias).toBe('Guests');
+        expect(f.state.servers.some((s) => s.interface === 'vlan30')).toBe(false);
     });
 
     it('a DHCP change lost or not put back, or the network change refused, says what happened', async () => {

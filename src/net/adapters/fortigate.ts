@@ -682,6 +682,7 @@ export class FortiGateNetworkController implements NetworkController {
             const parent = lanParent(interfaces);
             const parentName = text(parent.name);
             const ifname = vlanInterfaceName(vlan);
+            // Compared without case: "VLAN30" counts as taken too.
             if (interfaces.some((i) => text(i.name).toLowerCase() === ifname)) throw new NetError('EXISTS', `The FortiGate already has an interface named '${ifname}'`);
             const twin = interfaces.find((i) => text(i.type) === 'vlan' && text(i.interface) === parentName && Number(i.vlanid) === vlan);
             if (twin) throw new NetError('EXISTS', `VLAN ${vlan} is already on '${parentName}' (interface '${text(twin.name)}')`);
@@ -852,7 +853,8 @@ export class FortiGateNetworkController implements NetworkController {
                     if (error instanceof FortiGateError && error.maybeDone) {
                         throw new NetError('CONFLICT', `Changing network '${current.name}' stopped halfway: the network is changed, and its DHCP change may or may not be stored. Check net_listNetworks.`);
                     }
-                    // The DHCP change surely failed: the network goes back to how it was.
+                    // The DHCP change (a PUT or a new server) surely failed, so nothing of it is stored: with the
+                    // network's name and address back, everything is as before and the refusal is the answer.
                     try {
                         await this.client.cmdbWrite('PUT', ['system', 'interface', current.id], Object.fromEntries(Object.keys(ifacePatch).map((key) => [key, raw[key] ?? ''])));
                     } catch {
@@ -866,6 +868,8 @@ export class FortiGateNetworkController implements NetworkController {
             throw new NetError('UNSUPPORTED', FORTIGATE_READ_ONLY, { capability: 'networks' });
         }
 
+        // What uses the network isn't in the basis: a plan exists only when nothing but its own DHCP servers
+        // (in the basis) does, and anything using it by apply time makes the fresh plan refuse.
         const basisOf = {
             change,
             controller: this.id,
